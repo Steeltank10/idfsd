@@ -112,8 +112,7 @@ public class RtpTrackerClient implements ClientModInitializer {
         int iz = (int) Math.floor(z);
         store.add(dim, ix, iz);
         store.writeMap(); // keep the HTML map always up to date; just press F5 in the browser
-        mc.player.displayClientMessage(Component.literal("[RTP Tracker] #" + store.size()
-            + " logged at " + ix + ", " + iz + "  (region " + cfg.regionName(ix, iz) + ")  - /rtpmap to view"), false);
+       
     }
 
     private static String serverKey(Minecraft mc) {
