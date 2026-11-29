@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RTP Tracker Map</title>
+<style>
+  :root { --bg:#10131a; --panel:#181d28; --text:#e6e9ef; --muted:#8b93a7; --line:#2a3245; --red:#ff3b3b; --accent:#ff6a00; }
+  * { box-sizing:border-box; }
+  html, body { height:100%; margin:0; background:var(--bg); color:var(--text); font:14px/1.4 system-ui, sans-serif; }
+  #app { display:flex; height:100%; }
+  #side { width:330px; max-width:45vw; background:var(--panel); border-right:1px solid var(--line); overflow-y:auto; padding:14px; flex:none; }
+  #mapwrap { position:relative; flex:1; min-width:0; }
+  canvas { position:absolute; inset:0; width:100%; height:100%; cursor:grab; display:block; }
+  canvas.drag { cursor:grabbing; }
+  h1 { font-size:18px; margin:0 0 2px; }
+  h2 { font-size:12px; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); margin:18px 0 6px; }
+  .sub { color:var(--muted); font-size:12px; }
+  .big { font-size:34px; font-weight:700; color:var(--red); line-height:1; }
+  label.opt { display:flex; align-items:center; gap:8px; margin:4px 0; cursor:pointer; }
+  input[type=number] { background:#222a3a; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:5px 8px; font:inherit; width:110px; min-width:0; }
+  .dimchip { display:flex; align-items:center; gap:8px; margin:3px 0; cursor:pointer; }
+  .sw { width:12px; height:12px; border-radius:50%; flex:none; }
+  select, button { background:#222a3a; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:5px 8px; font:inherit; }
+  button { cursor:pointer; } button:hover { border-color:var(--accent); }
+  .row { display:flex; gap:8px; align-items:center; margin:6px 0; }
+  .row > label { color:var(--muted); width:80px; flex:none; }
+  .row > select { flex:1; }
+  ul { list-style:none; margin:0; padding:0; }
+  li.item { display:flex; align-items:center; gap:8px; padding:4px 6px; border-radius:6px; cursor:pointer; }
+  li.item:hover { background:#222a3a; }
+  .nm { width:38px; font-weight:600; flex:none; }
+  .bar { flex:1; height:8px; background:#222a3a; border-radius:4px; overflow:hidden; }
+  .bar > i { display:block; height:100%; background:linear-gradient(90deg,var(--accent),var(--red)); }
+  .ct { width:64px; text-align:right; color:var(--muted); font-variant-numeric:tabular-nums; flex:none; }
+  #tip { position:absolute; pointer-events:none; background:#000c; border:1px solid var(--line); padding:4px 8px; border-radius:6px; font-size:12px; display:none; white-space:nowrap; }
+  #hint { position:absolute; left:12px; bottom:10px; color:var(--muted); font-size:12px; background:#0009; padding:3px 8px; border-radius:6px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <aside id="side">
+    <h1>RTP Tracker</h1>
+    <div class="sub" id="srv"></div>
+    <div style="margin-top:12px"><span class="big" id="total">0</span> <span class="sub">random teleports</span></div>
+
+    <h2>View</h2>
+    <div class="sub" style="margin-bottom:2px">Dimensions (toggle any)</div>
+    <div id="dims"></div>
+    <div class="sub" style="margin-top:10px">Cell size (blocks)</div>
+    <div class="row"><button id="rMinus" title="Smaller cells">&minus;</button><input type="number" id="rsize" min="500" step="5000"><button id="rPlus" title="Bigger cells">+</button><span class="sub" id="rinfo"></span></div>
+    <div class="sub" style="margin-top:10px">World size (full width, blocks)</div>
+    <div class="row"><input type="number" id="wsize" min="1000" step="1000"><button id="wApply">Set</button></div>
+    <div class="row"><button class="w" data-w="20000">20k</button><button class="w" data-w="60000">60k</button><button class="w" data-w="225000">225k</button><button class="w" data-w="600000">600k</button></div>
+    <label class="opt"><input type="checkbox" id="oDots" checked> Red dots</label>
+    <label class="opt"><input type="checkbox" id="oCells" checked> Shade regions by count</label>
+    <label class="opt"><input type="checkbox" id="oHeat"> Heatmap glow</label>
+    <label class="opt"><input type="checkbox" id="oGrid" checked> Region grid + names</label>
+    <div class="row"><button id="bFit">Reset view</button><button id="bCsv">Export CSV</button></div>
+
+    <h2>Regions (most RTPs first)</h2>
+    <ul id="regions"></ul>
+
+    <h2>Top hotspots (5,000-block cells)</h2>
+    <ul id="hot"></ul>
+
+    <p class="sub" style="margin-top:18px">The mod rewrites this file after every RTP. Press F5 to see new dots.</p>
+  </aside>
+  <main id="mapwrap">
+    <canvas id="c"></canvas>
+    <div id="tip"></div>
+    <div id="hint">Drag to pan · Scroll to zoom · Click a region in the list to jump to it</div>
+  </main>
+</div>
+
+<script>
+const D = __DATA__;
+let world = D.world, HALF = world / 2;
+const $ = id => document.getElementById(id);
+const cv = $('c'), ctx = cv.getContext('2d');
+let W = 0, H = 0, dpr = 1;
+let view = { cx: 0, cz: 0, scale: 0.004 };
+
+// ---------- state ----------
+const dims = [...new Set(D.points.map(p => p.d))];
+if (!dims.length) dims.push('minecraft:overworld');
+const counts = {};
+D.points.forEach(p => counts[p.d] = (counts[p.d] || 0) + 1);
+const shown = new Set(dims.includes('minecraft:overworld') ? ['minecraft:overworld'] : [dims.slice().sort((a, b) => counts[b] - counts[a])[0]]);
+const DIMCOL = { 'minecraft:overworld': '255,59,59', 'minecraft:the_nether': '255,170,40', 'minecraft:the_end': '190,110,255' };
+const dimCol = d => DIMCOL[d] || '80,200,255';
+let regionSize = D.region;
+let pts = [];
+let cellCounts = new Map(), maxCell = 1, cells = 1;
+
+try { const s = JSON.parse(localStorage.getItem('rtpmap-opts') || '{}');
+  ['oDots','oCells','oHeat','oGrid'].forEach(k => { if (k in s) $(k).checked = s[k]; });
+  if (s.regionSize) regionSize = s.regionSize;
+  if (s.world >= 1000) { world = s.world; HALF = world / 2; }
+  if (Array.isArray(s.shown)) { const v = s.shown.filter(d => dims.includes(d)); if (v.length) { shown.clear(); v.forEach(d => shown.add(d)); } }
+} catch (e) {}
+
+// ---------- helpers ----------
+function colName(i) { let s = ''; i++; while (i > 0) { const m = (i - 1) % 26; s = String.fromCharCode(65 + m) + s; i = Math.floor((i - 1) / 26); } return s; }
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+function cellOf(x, z, size) {
+  const n = Math.ceil(world / size);
+  return [clamp(Math.floor((x + HALF) / size), 0, n - 1), clamp(Math.floor((z + HALF) / size), 0, n - 1)];
+}
+const cellName = (c, r) => colName(c) + (r + 1);
+const fmt = n => n.toLocaleString();
+
+// ---------- data ----------
+function rebuild() {
+  pts = D.points.filter(p => shown.has(p.d));
+  cells = Math.ceil(world / regionSize);
+  cellCounts = new Map(); maxCell = 1;
+  for (const p of pts) {
+    const [c, r] = cellOf(p.x, p.z, regionSize), k = c + ',' + r;
+    const v = (cellCounts.get(k) || 0) + 1; cellCounts.set(k, v); if (v > maxCell) maxCell = v;
+  }
+  $('total').textContent = fmt(pts.length);
+
+  // region list
+  const list = [...cellCounts.entries()].map(([k, v]) => { const [c, r] = k.split(',').map(Number); return { c, r, v }; })
+    .sort((a, b) => b.v - a.v);
+  $('regions').innerHTML = list.length ? '' : '<li class="sub">No RTPs logged yet.</li>';
+  for (const it of list) {
+    const li = document.createElement('li'); li.className = 'item';
+    li.innerHTML = `<span class="nm">${cellName(it.c, it.r)}</span><span class="bar"><i style="width:${it.v / maxCell * 100}%"></i></span><span class="ct">${it.v} · ${(it.v / pts.length * 100).toFixed(0)}%</span>`;
+    li.onclick = () => zoomTo(-HALF + (it.c + .5) * regionSize, -HALF + (it.r + .5) * regionSize, regionSize * 1.3);
+    $('regions').appendChild(li);
+  }
+
+  // fine hotspots
+  const fine = new Map();
+  for (const p of pts) { const [c, r] = cellOf(p.x, p.z, 5000), k = c + ',' + r; fine.set(k, (fine.get(k) || 0) + 1); }
+  const top = [...fine.entries()].map(([k, v]) => { const [c, r] = k.split(',').map(Number); return { c, r, v }; })
+    .sort((a, b) => b.v - a.v).slice(0, 10);
+  const maxF = top.length ? top[0].v : 1;
+  $('hot').innerHTML = top.length ? '' : '<li class="sub">Nothing yet.</li>';
+  for (const it of top) {
+    const cx = Math.round(-HALF + (it.c + .5) * 5000), cz = Math.round(-HALF + (it.r + .5) * 5000);
+    const li = document.createElement('li'); li.className = 'item';
+    li.innerHTML = `<span class="nm" style="width:auto;min-width:96px;font-weight:500">${fmt(cx)}, ${fmt(cz)}</span><span class="bar"><i style="width:${it.v / maxF * 100}%"></i></span><span class="ct">${it.v}</span>`;
+    li.onclick = () => zoomTo(cx, cz, 10000);
+    $('hot').appendChild(li);
+  }
+  draw();
+}
+
+// ---------- view ----------
+const fitScale = () => Math.min(W, H) / (world * 1.05);
+function fit() { view = { cx: 0, cz: 0, scale: fitScale() }; draw(); }
+function zoomTo(x, z, span) { view = { cx: x, cz: z, scale: clamp(Math.min(W, H) / span, fitScale() * 0.8, 2) }; draw(); }
+function saveOpts() {
+  try { localStorage.setItem('rtpmap-opts', JSON.stringify({
+    oDots: $('oDots').checked, oCells: $('oCells').checked, oHeat: $('oHeat').checked, oGrid: $('oGrid').checked, regionSize, world, shown: [...shown] })); } catch (e) {}
+}
+
+// ---------- draw ----------
+function draw() {
+  if (!W) return;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  const s = view.scale;
+  const X = x => (x - view.cx) * s + W / 2, Z = z => (z - view.cz) * s + H / 2;
+  const x0 = X(-HALF), z0 = Z(-HALF), sz = world * s;
+
+  ctx.fillStyle = '#0b0e14'; ctx.fillRect(x0, z0, sz, sz);
+
+  // shaded regions
+  if ($('oCells').checked) {
+    for (const [k, v] of cellCounts) {
+      const [c, r] = k.split(',').map(Number);
+      ctx.fillStyle = `rgba(255,106,0,${0.10 + 0.5 * v / maxCell})`;
+      ctx.fillRect(X(-HALF + c * regionSize), Z(-HALF + r * regionSize), regionSize * s + 0.5, regionSize * s + 0.5);
+    }
+  }
+
+  // heatmap glow
+  if ($('oHeat').checked && pts.length) {
+    ctx.save(); ctx.globalCompositeOperation = 'lighter';
+    const R = 26;
+    for (const p of pts) {
+      const px = X(p.x), pz = Z(p.z);
+      if (px < -R || pz < -R || px > W + R || pz > H + R) continue;
+      const g = ctx.createRadialGradient(px, pz, 0, px, pz, R);
+      g.addColorStop(0, 'rgba(255,70,0,0.22)'); g.addColorStop(1, 'rgba(255,70,0,0)');
+      ctx.fillStyle = g; ctx.fillRect(px - R, pz - R, R * 2, R * 2);
+    }
+    ctx.restore();
+  }
+
+  // grid + names
+  if ($('oGrid').checked) {
+    ctx.lineWidth = 1; ctx.strokeStyle = '#2f3a52'; ctx.beginPath();
+    for (let i = 0; i <= cells; i++) {
+      const gx = X(-HALF + i * regionSize), gz = Z(-HALF + i * regionSize);
+      ctx.moveTo(gx, z0); ctx.lineTo(gx, z0 + Math.ceil(world / regionSize) * regionSize * s);
+      ctx.moveTo(x0, gz); ctx.lineTo(x0 + Math.ceil(world / regionSize) * regionSize * s, gz);
+    }
+    ctx.stroke();
+    const cellPx = regionSize * s;
+    if (cellPx > 28) {
+      const fs = clamp(cellPx * 0.22, 11, 30);
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      for (let c = 0; c < cells; c++) for (let r = 0; r < cells; r++) {
+        const cx = X(-HALF + (c + .5) * regionSize), cz = Z(-HALF + (r + .5) * regionSize);
+        if (cx < -cellPx || cz < -cellPx || cx > W + cellPx || cz > H + cellPx) continue;
+        const v = cellCounts.get(c + ',' + r) || 0;
+        ctx.fillStyle = v ? 'rgba(255,255,255,.75)' : 'rgba(255,255,255,.22)';
+        ctx.font = `600 ${fs}px system-ui, sans-serif`;
+        ctx.fillText(cellName(c, r), cx, cz - (cellPx > 90 && v ? fs * .45 : 0));
+        if (cellPx > 90 && v) { ctx.font = `${fs * .6}px system-ui, sans-serif`; ctx.fillStyle = 'rgba(255,200,170,.9)'; ctx.fillText(v + ' RTPs', cx, cz + fs * .55); }
+      }
+    }
+  }
+
+  ctx.strokeStyle = '#5a6a8f'; ctx.lineWidth = 2; ctx.strokeRect(x0, z0, sz, sz);
+
+  // origin cross
+  ctx.strokeStyle = '#ffffff30'; ctx.lineWidth = 1; ctx.beginPath();
+  ctx.moveTo(X(0), z0); ctx.lineTo(X(0), z0 + sz); ctx.moveTo(x0, Z(0)); ctx.lineTo(x0 + sz, Z(0)); ctx.stroke();
+
+  // red dots
+  if ($('oDots').checked) {
+    const r = clamp(2 + s * 400, 2.5, 6);
+    ctx.strokeStyle = 'rgba(0,0,0,.55)'; ctx.lineWidth = 1;
+    for (const p of pts) {
+      const px = X(p.x), pz = Z(p.z);
+      if (px < -8 || pz < -8 || px > W + 8 || pz > H + 8) continue;
+      ctx.fillStyle = `rgba(${dimCol(p.d)},.85)`;
+      ctx.beginPath(); ctx.arc(px, pz, r, 0, 6.2832); ctx.fill(); ctx.stroke();
+    }
+  }
+}
+
+// ---------- interaction ----------
+let drag = null;
+cv.addEventListener('mousedown', e => { drag = { x: e.clientX, y: e.clientY, cx: view.cx, cz: view.cz }; cv.classList.add('drag'); });
+addEventListener('mouseup', () => { drag = null; cv.classList.remove('drag'); });
+addEventListener('mousemove', e => {
+  const b = cv.getBoundingClientRect(), mx = e.clientX - b.left, my = e.clientY - b.top;
+  if (drag) { view.cx = drag.cx - (e.clientX - drag.x) / view.scale; view.cz = drag.cz - (e.clientY - drag.y) / view.scale; draw(); }
+  const tip = $('tip');
+  if (mx < 0 || my < 0 || mx > b.width || my > b.height) { tip.style.display = 'none'; return; }
+  const wx = Math.round((mx - W / 2) / view.scale + view.cx), wz = Math.round((my - H / 2) / view.scale + view.cz);
+  if (Math.abs(wx) > HALF || Math.abs(wz) > HALF) { tip.style.display = 'none'; return; }
+  const [c, r] = cellOf(wx, wz, regionSize);
+  tip.innerHTML = `X ${fmt(wx)}, Z ${fmt(wz)}<br>Region ${cellName(c, r)} · ${cellCounts.get(c + ',' + r) || 0} RTPs`;
+  tip.style.display = 'block'; tip.style.left = Math.min(mx + 14, W - 150) + 'px'; tip.style.top = Math.min(my + 14, H - 50) + 'px';
+});
+cv.addEventListener('wheel', e => {
+  e.preventDefault();
+  const b = cv.getBoundingClientRect(), mx = e.clientX - b.left, my = e.clientY - b.top;
+  const ns = clamp(view.scale * Math.exp(-e.deltaY * 0.0015), fitScale() * 0.8, 2);
+  const wx = (mx - W / 2) / view.scale + view.cx, wz = (my - H / 2) / view.scale + view.cz;
+  view.scale = ns; view.cx = wx - (mx - W / 2) / ns; view.cz = wz - (my - H / 2) / ns; draw();
+}, { passive: false });
+
+['oDots', 'oCells', 'oHeat', 'oGrid'].forEach(id => $(id).addEventListener('change', () => { saveOpts(); draw(); }));
+$('bFit').onclick = fit;
+$('bCsv').onclick = () => {
+  const rows = ['x,z,dimension,region,time'].concat(D.points.map(p => {
+    const [c, r] = cellOf(p.x, p.z, regionSize);
+    return [p.x, p.z, p.d, cellName(c, r), new Date(p.t).toISOString()].join(',');
+  }));
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([rows.join('\n')], { type: 'text/csv' }));
+  a.download = 'rtp-log.csv'; a.click();
+};
+
+// selects
+$('srv').textContent = D.server + ' · world ' + fmt(world) + ' × ' + fmt(world);
+function minCell() { return Math.max(500, Math.ceil(world / 300)); }   // keeps the grid at <=300x300 cells
+function setRegion(v) {
+  regionSize = clamp(Math.round(v) || D.region, minCell(), world);
+  $('rsize').value = regionSize;
+  $('rinfo').textContent = Math.ceil(world / regionSize) + '×' + Math.ceil(world / regionSize);
+  saveOpts(); rebuild();
+}
+function setWorld(v) {
+  world = Math.max(1000, Math.round(v) || D.world); HALF = world / 2;
+  $('wsize').value = world;
+  $('srv').textContent = D.server + ' · world ' + fmt(world) + ' × ' + fmt(world) + ' (border ±' + fmt(HALF) + ')';
+  regionSize = clamp(regionSize, minCell(), world);
+  $('rsize').value = regionSize;
+  $('rinfo').textContent = Math.ceil(world / regionSize) + '×' + Math.ceil(world / regionSize);
+  saveOpts(); rebuild(); fit();
+}
+function buildDims() {
+  $('dims').innerHTML = '';
+  for (const d of dims) {
+    const l = document.createElement('label'); l.className = 'dimchip';
+    l.innerHTML = `<input type="checkbox" ${shown.has(d) ? 'checked' : ''}><span class="sw" style="background:rgb(${dimCol(d)})"></span>${d.replace('minecraft:', '')} <span class="sub">(${counts[d] || 0})</span>`;
+    l.querySelector('input').onchange = e => { e.target.checked ? shown.add(d) : shown.delete(d); saveOpts(); rebuild(); };
+    $('dims').appendChild(l);
+  }
+}
+$('rMinus').onclick = () => { const s = regionSize; setRegion(s > 20000 ? s - 5000 : s > 5000 ? s - 1000 : s - 500); };
+$('rPlus').onclick = () => { const s = regionSize; setRegion(s >= 20000 ? s + 5000 : s >= 5000 ? s + 1000 : s + 500); };
+$('rsize').onchange = e => setRegion(+e.target.value);
+$('wApply').onclick = () => setWorld(+$('wsize').value);
+$('wsize').addEventListener('keydown', e => { if (e.key === 'Enter') setWorld(+$('wsize').value); });
+$('rsize').addEventListener('keydown', e => { if (e.key === 'Enter') setRegion(+$('rsize').value); });
+document.querySelectorAll('button.w').forEach(b => b.onclick = () => setWorld(+b.dataset.w));
+buildDims();
+$('wsize').value = world;
+regionSize = clamp(regionSize, minCell(), world);
+$('rsize').value = regionSize;
+$('rinfo').textContent = Math.ceil(world / regionSize) + '×' + Math.ceil(world / regionSize);
+$('srv').textContent = D.server + ' · world ' + fmt(world) + ' × ' + fmt(world) + ' (border ±' + fmt(HALF) + ')';
+
+function resize() {
+  dpr = window.devicePixelRatio || 1; W = cv.clientWidth; H = cv.clientHeight;
+  cv.width = W * dpr; cv.height = H * dpr; draw();
+}
+addEventListener('resize', resize);
+resize(); fit(); rebuild();
+</script>
+</body>
+</html>
